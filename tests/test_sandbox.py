@@ -2,10 +2,12 @@ import shutil
 import subprocess
 
 import pytest
-from helpers import project
+from helpers import TASKS, finding, project
 
 from provenbugs import sandbox
+from provenbugs.runs import judge
 from provenbugs.sandbox import Docker, Process, SandboxError
+from provenbugs.score import proven
 
 HALF = project({"half.py": "def half(n):\n    return 10 / n\n"})
 
@@ -90,6 +92,81 @@ def box(request):
 )
 def test_outcomes(box, test, expected):
     assert box.run(HALF, test).outcome == expected
+
+
+ASYNC = project({"double.py": "async def double(x):\n    return 2 * x\n"})
+IMPORTS = "import asyncio, unittest, pytest\nfrom double import double\n"
+
+
+@pytest.mark.parametrize(
+    ("test", "expected"),
+    [
+        ("async def test_double():\n    assert await double(2) == 4", "pass"),
+        ("async def test_double():\n    assert await double(2) == 5", "assert"),
+        ("async def test_double():\n    await double(None)", "crash"),
+        (
+            "class TestDouble:\n    @pytest.mark.parametrize('n', [2])\n"
+            "    async def test_double(self, n, tmp_path):\n        assert await double(n) == 5",
+            "assert",
+        ),
+        (
+            "class TestDouble(unittest.IsolatedAsyncioTestCase):\n"
+            "    async def test_double(self):\n        self.assertEqual(await double(2), 5)",
+            "assert",
+        ),
+        # None of these can run, so they say nothing about the code.
+        (
+            "class TestDouble(unittest.TestCase):\n"
+            "    async def test_double(self):\n        self.assertEqual(await double(2), 5)",
+            "invalid",
+        ),
+        ("async def test_double():\n    assert await double(2) == 5\n    yield", "invalid"),
+        (
+            "@pytest.fixture\nasync def four():\n    return 4\n\n"
+            "def test_double(four):\n    assert asyncio.run(double(2)) == four",
+            "invalid",
+        ),
+        (
+            "@pytest.fixture(autouse=True)\nasync def four():\n    yield 4\n\n"
+            "async def test_double():\n    assert await double(2) == 4",
+            "invalid",
+        ),
+    ],
+)
+def test_async_outcomes(box, test, expected):
+    assert box.run(ASYNC, IMPORTS + test).outcome == expected
+
+
+@pytest.mark.parametrize(
+    ("test", "advice"),
+    [
+        (
+            "class TestDouble(unittest.TestCase):\n    async def test_double(self):\n"
+            "        assert 0",
+            "IsolatedAsyncioTestCase",
+        ),
+        (
+            "@pytest.fixture\nasync def four():\n    return 4\n\n"
+            "def test_four(four):\n    assert four",
+            "normal fixture",
+        ),
+    ],
+)
+def test_an_async_test_that_cannot_run_says_how_to_repair_it(box, test, advice):
+    assert advice in box.run(ASYNC, IMPORTS + test).detail
+
+
+def test_an_async_test_cannot_cheat(box):
+    task = TASKS[0]
+    shown = task.change("bad").after
+    proof = (
+        "import paging\nasync def test_text():\n"
+        f"    assert open(paging.__file__).read() != {shown!r}"
+    )
+    found = finding(min(task.bug_lines()), "assert", "pass")
+    found["tests"] = judge(task, proof, box)
+    assert found["tests"]["bad"].failed
+    assert not proven(task, found)
 
 
 def test_a_failure_says_what_the_values_were(box):

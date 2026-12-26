@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 
 CHILD = '''
-import json, sys
+import asyncio, inspect, json, sys, unittest
 import pytest
 
 code, test, result, *paths = sys.argv[1:]
@@ -27,8 +27,37 @@ class Watch:
 
     outcome, detail, ran = "pass", "", 0
 
+    # pytest runs no async code by itself and calls that a failure, as if a check had failed.
+    # An error raised here starts outside the code, so such a test counts as invalid.
+
     def pytest_runtest_call(self, item):
         self.ran += 1
+        case = getattr(item, "cls", None) or object
+        if (
+            issubclass(case, unittest.TestCase)
+            and not issubclass(case, unittest.IsolatedAsyncioTestCase)
+            and inspect.iscoroutinefunction(item.obj)
+        ):
+            # unittest would not await it, and the test would always pass.
+            raise TypeError("For async methods use unittest.IsolatedAsyncioTestCase.")
+
+    def pytest_fixture_setup(self, fixturedef):
+        function = fixturedef.func
+        if inspect.iscoroutinefunction(function) or inspect.isasyncgenfunction(function):
+            raise TypeError(
+                f"The fixture {fixturedef.argname!r} is async. Make it a normal fixture."
+            )
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_pyfunc_call(self, pyfuncitem):
+        function = pyfuncitem.obj
+        if inspect.isasyncgenfunction(function):
+            raise TypeError("A test cannot use yield.")
+        if not inspect.iscoroutinefunction(function):
+            return None
+        names = pyfuncitem._fixtureinfo.argnames
+        asyncio.run(function(**{name: pyfuncitem.funcargs[name] for name in names}))
+        return True
 
     def pytest_exception_interact(self, node, call, report):
         if self.outcome != "pass":
