@@ -3,7 +3,7 @@ from urllib.error import HTTPError, URLError
 
 import pytest
 
-from provenbugs import cli, repo, reviewers
+from provenbugs import cli, repo, reviewers, sandbox
 from provenbugs.tasks import Change
 
 OLD = "def half(n):\n    return n / 2\n"
@@ -86,6 +86,29 @@ def test_moved_new_and_odd_files_are_found(folder, git):
 def test_the_name_for_import(name, files, module):
     root = repo._root(name, dict.fromkeys([name, *files], b""))
     assert Change("", "", name, "", "", {}, root).module == module
+
+
+@pytest.mark.parametrize(
+    ("file", "line", "others"),
+    [
+        # Like `python backend/main.py`, the file next to it wins over one in the root folder.
+        ("backend/main.py", "from db import URL", ["backend/db.py", "db.py"]),
+        # A folder without `__init__.py` is also a package.
+        ("backend/main.py", "from backend.db import URL", ["backend/db.py"]),
+        # `app/app.py` must not hide the folder `app`.
+        ("app/main.py", "from app.db import URL", ["app/db.py", "app/app.py"]),
+    ],
+)
+def test_both_kinds_of_import_work(tmp_path, git, file, line, others):
+    # Only the file next to the changed one has the right value.
+    nearest = file.partition("/")[0] + "/db.py"
+    write(tmp_path, {name: f"URL = {int(name == nearest)}\n" for name in others})
+    git("add", ".")
+    git("commit", "-qm", "Start")
+    write(tmp_path, {file: line + "\n"})
+    (change,), _ = repo.changes(tmp_path, "HEAD")
+    proof = f"from {change.module} import URL\nassert URL == 1"
+    assert sandbox.Process().run(change, proof) == ("pass", "")
 
 
 def test_an_unknown_base_is_an_error(folder, capsys):

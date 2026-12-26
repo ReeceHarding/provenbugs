@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 from importlib.resources import files as package_files
+from pathlib import PurePosixPath
 from typing import NamedTuple
 
 from .tasks import Change
@@ -39,10 +40,22 @@ class SandboxError(RuntimeError):
     """The sandbox itself does not work, so no result can be trusted."""
 
 
+def _paths(change: Change) -> list[str]:
+    paths = [change.root, "."]
+    folder = PurePosixPath(change.file).parent
+    # `app/app.py` next to the file would hide the folder `app`, and with it the name for import.
+    top = change.module.partition(".")[0]
+    hiding = {str(folder / f"{top}.py"), str(folder / top / "__init__.py")}
+    if str(folder / "__init__.py") in change.files or hiding & change.files.keys():
+        return paths
+    # As in `python folder/script.py`, the files next to the script come first.
+    return [str(folder), *paths]
+
+
 def _run(command: list[str], change: Change, test: str) -> Result:
     job = {
         "files": {name: base64.b64encode(data).decode() for name, data in change.files.items()},
-        "paths": [change.root, "."],
+        "paths": _paths(change),
         "test": test,
         "seconds": SECONDS,
     }
